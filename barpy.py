@@ -7,13 +7,15 @@ import photutils.isophote as phot
 import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
 import pandas as pd
-import matplotlib.image as mpimg
-from tqdm.notebook import tqdm
+from tqdm.auto import tqdm
 import scipy.stats as stats
+from scipy.ndimage import rotate, zoom, map_coordinates
 
 
-
+### ================= ###
 ### General functions ###
+### ================= ###
+
 
 def circdiff(angleA, angleB, units = 'deg'):
     '''
@@ -33,9 +35,9 @@ def circdiff(angleA, angleB, units = 'deg'):
 
 
 
-
+### =============== ###
 ### Ellipse fitting ###
-
+### =============== ###
 
 
 def fit_ellipses(img, sma0 = np.nan, eps0 = np.nan, pa0 = np.nan, x0 = np.nan, y0 = np.nan, config = None):
@@ -862,3 +864,520 @@ def ellipse_grid(img, sma0, n_pa0 = 10, n_eps0 = 10, plot = False):
 
         
     return df
+
+
+
+
+
+
+### ===================== ###
+### Fourier Decomposition ###
+### ===================== ###
+
+
+def deproject_galaxy(image, inc, pa_deg, conserve_flux=False):
+    """
+    Deprojects a galaxy image without clipping the edges by dynamically
+    expanding the array sizes during rotation and stretching.
+    """
+    inc_rad = np.radians(inc)
+    
+    # Rotate the input array. This aligns the major axis vertically without losing any data.
+    rotated_img = rotate(image, pa_deg, reshape=True, order=3, mode='constant', cval=0.0)
+    
+    # Calculate the horizontal stretch
+    stretch_factor = 1.0 / np.cos(inc_rad)
+    
+    # Stretch only the horizontal axis (axis 1)
+    stretched_img = zoom(rotated_img, (1.0, stretch_factor), order=3)
+    
+    # Rotate back to restore original sky alignment orientation
+    final_img = rotate(stretched_img, -pa_deg, reshape=True, order=3, mode='constant', cval=0.0)
+    
+    # Optional flux conservation
+    if conserve_flux:
+        final_img *= np.cos(inc_rad)
+        
+    return final_img
+
+
+
+
+
+def image_to_polar(image, center=None, num_r=100, num_phi=360, max_r=None):
+    """
+    Warps a deprojected Cartesian image into polar coordinates (R, Phi).
+
+    IMPORTANT: Phi here is mathematical angles, i.e. counter-clockwise from the positive x-axis. To convert to astro-standard
+    East of North (i.e., counter-clockwise from positive y-axis), do: PA_here = 90 - PA_astro. Or PA_here - 90 = PA_astro?
+    """
+    ny, nx = image.shape
+    if center is None:
+        cy, cx = ny / 2.0 - 0.5, nx / 2.0 - 0.5
+    else:
+        cy, cx = center
+        
+    if max_r is None:
+        # Default to the largest circle that fits in the image
+        max_r = min(cy, cx, ny - 1 - cy, nx - 1 - cx)
+        
+    # Create grid of target polar coordinates
+    r_vals = np.linspace(0, max_r, num_r)
+    phi_vals = np.linspace(0, 2 * np.pi, num_phi, endpoint=False)# - np.pi/2
+    
+    R, PHI = np.meshgrid(r_vals, phi_vals, indexing='ij')
+    
+    # Map polar back to Cartesian coordinates for sampling
+    y_source = cy + R * np.sin(PHI)
+    x_source = cx + R * np.cos(PHI)
+    
+    # Sample the pixels using cubic interpolation (order=3)
+    polar_image = map_coordinates(image, [y_source, x_source], order=3, mode='constant', cval=0.0)
+    
+    return r_vals, np.degrees(phi_vals), polar_image
+
+
+
+def fourier_decompose_polar(r_vals, polar_image, max_m=6):
+    """
+    Performs 1D Fourier decomposition across each radial bin of a polar image.
+    """
+    num_r, num_phi = polar_image.shape
+    
+    # Compute the Real FFT along the azimuthal axis (axis 1)
+    # rfft is faster and cleaner since our image data is purely real numbers
+    fft_vals = np.fft.rfft(polar_image, axis=1) 
+    
+    # Normalize by the number of angular bins to keep amplitudes physical
+    # The m=0 component requires an extra factor of 0.5 depending on convention,
+    # but dividing the full array by num_phi is the standard standard baseline.
+    fft_vals = fft_vals / num_phi
+    
+    # Store results in dictionaries mapped by mode m
+    amplitudes = {}
+    phases = {}
+    
+    # m=0 is the axisymmetric component (average profile)
+    amplitudes[0] = np.abs(fft_vals[:, 0])
+    phases[0] = np.zeros_like(r_vals)
+    
+    for m in range(1, max_m + 1):
+        # In rfft, the index directly corresponds to mode m
+        complex_coef = fft_vals[:, m]
+        
+        # Multiply by 2 because rfft throws away negative frequencies 
+        # (conservation of power for real signals)
+        amplitudes[m] = 2.0 * np.abs(complex_coef)
+        
+        # Calculate the phase angle (divided by m to map back to spatial radians)
+        phase = np.degrees(np.angle(complex_coef) / m)
+        
+        phase = (90.0 - phase) % 180.0 #Convert angle from math to astro (EoN) angle.
+        
+        phases[m] = phase
+
+
+        
+    return amplitudes, phases
+
+
+
+
+
+
+def calculate_sky_sigma(image, corner_fraction=0.10, max_iter=5, sigma_thresh=3.0):
+    """
+    Automatically estimates the background sky noise (sigma) by sampling 
+    and sigma-clipping the pixels in the four corners of the image.
+    
+    Parameters:
+    -----------
+    image : numpy.ndarray
+        The original 2D Cartesian galaxy image.
+    corner_fraction : float
+        The percentage of the image width/height to slice from each corner.
+        Default is 0.10 (10% from each edge).
+    max_iter : int
+        Number of iterations for the sigma-clipping cleanup loop.
+    sigma_thresh : float
+        The outlier rejection threshold for the sigma-clipping.
+    """
+    ny, nx = image.shape
+    box_y = int(ny * corner_fraction)
+    box_x = int(nx * corner_fraction)
+    
+    # 1. Extract pixel values from the 4 corners
+    top_left     = image[:box_y, :box_x].flatten()
+    top_right    = image[:box_y, -box_x:].flatten()
+    bottom_left  = image[-box_y:, :box_x].flatten()
+    bottom_right = image[-box_y:, -box_x:].flatten()
+    
+    # Combine all corner pixels into a single background pool
+    sky_pixels = np.concatenate([top_left, top_right, bottom_left, bottom_right])
+    
+    # Remove any NaN or Inf values that might be present from masking
+    sky_pixels = sky_pixels[np.isfinite(sky_pixels)]
+    
+    # 2. Automated Sigma-Clipping Loop
+    # This rejects outlier pixels (like stars or cosmic rays) from the sky pool
+    for i in range(max_iter):
+        if len(sky_pixels) == 0:
+            break
+        mean = np.mean(sky_pixels)
+        std  = np.std(sky_pixels)
+        
+        # Keep only pixels that are within +/- 3 sigma of the mean
+        mask = np.abs(sky_pixels - mean) < (sigma_thresh * std)
+        
+        # If no more pixels are rejected, the statistic has converged
+        if np.all(mask):
+            break
+            
+        sky_pixels = sky_pixels[mask]
+        
+    # Return the finalized clean standard deviation
+    return np.std(sky_pixels)
+
+
+
+
+class fourier_decomposition_config:
+    def __init__(self):
+        self.resolution_r = 1000
+        self.max_r = None
+        self.resolution_phi = 1000
+        self.plot = True
+        self.max_mode = 2
+
+
+        self.noise_corner_fraction = 0.1
+        self.noise_max_iter = 3
+        self.noise_sigma_thresh = 3
+
+
+class fourier_output:
+    def __init__(self, r_vals, amps, phi, sky_noise):
+        self.r = r_vals
+        self.amp = amps
+        self.phi = phi
+
+        self.sky_noise = sky_noise
+
+        if 0 in amps.keys():
+            self.A0 = self.amp[0]
+
+        if 2 in amps.keys():
+            self.A2 = self.amp[2]
+            self.phi2 = self.phi[2]
+
+        if 0 in self.amp.keys() and 2 in self.amp.keys():
+            self.A2_A0 = self.amp[2]/self.amp[0]
+
+
+
+
+    def plot(self):
+        plt.figure(figsize = (10,4))
+        plt.subplot(2,2,1)
+
+        plt.plot(self.r, self.amp[0])
+
+
+        plt.xlabel('Radius')
+        plt.ylabel('A0')
+
+        
+        plt.subplot(2,2,2)
+
+        plt.plot(self.r, self.amp[2]/self.amp[0])
+
+        
+        plt.xlabel('Radius')
+        plt.ylabel('A2/A0')
+        plt.ylim(0,2)
+
+        
+        plt.subplot(2,2,3)
+
+        plt.plot(self.r, self.amp[2])
+        plt.xlabel('Radius')
+        plt.ylabel('A2')
+
+
+
+        plt.subplot(2,2,4)
+
+        plt.plot(self.r, self.phi[2])
+        plt.xlabel('Radius')
+        plt.ylabel('Phi2')
+
+
+
+
+        plt.tight_layout()
+        plt.show()
+
+        
+
+
+
+        
+
+def fourier_decomposition(img, inc = None, pa_disc = None, center = None, config = None):
+    """
+    DESCRIPTION:
+    
+    This function will use Fourier-techiniques to calculate XYZ.
+    
+    
+    It is a multi-step process:
+    1 - Deproject the image using the inclination and PA of the major axis. This is only done is inc and pa_disc values are used as input
+    2 - Then, transform from cartesian coordinates to polar coordinates. Fourier decomposition evaluates the azimuthal variations 
+    (changes in brightness as you go around in a circle) at distinct radial distances from the galaxy's center. 
+    Doing this directly on a square pixel grid is computationally messy, so converting the image to a polar grid 
+    simplifies the Fourier math into a straightforward 1D Fast Fourier Transform (FFT) for each radius.
+    3 - Do the FFT.
+
+    """
+    
+    if config == None:
+        config = fourier_decomposition_config()
+
+
+
+    ### Step 1: deproject image 
+    if inc is not None and pa_disc is not None:
+        deprojected_image = deproject_galaxy(img, inc, pa_disc, conserve_flux = False)
+    else:
+        deprojected_image = img
+
+
+
+
+    ### Step 2: 
+    r_vals, phi_vals, polar_image = image_to_polar(deprojected_image, center=center, num_r=config.resolution_r, num_phi = config.resolution_phi, max_r = config.max_r)
+
+
+
+    ### Step 3:
+    amps, phases = fourier_decompose_polar(r_vals, polar_image, max_m=config.max_mode)
+
+
+
+    
+    ### Step 4: Calcualte sky sigma, not really needed now but will be needed later to extract bar properties
+    sky_noise = calculate_sky_sigma(img, corner_fraction=config.noise_corner_fraction, max_iter=config.noise_max_iter, sigma_thresh=config.noise_sigma_thresh)
+
+
+
+    results = fourier_output(r_vals, amps, phases, sky_noise)
+
+
+
+    if config.plot:
+
+        nfigs = 3
+        if inc is None and pa_disc is None:
+            nfigs = 2
+        i_fig = 1
+
+        plt.figure(figsize = (nfigs * 3,3))
+
+        plt.subplot(1,nfigs,i_fig)
+        plt.imshow(np.log10(img), origin='lower', norm='asinh')
+        plt.title('Input Image')
+        #plt.colorbar()
+        i_fig+=1
+
+
+        if inc is not None and pa_disc is not None:
+            plt.subplot(1,nfigs,i_fig)
+            plt.imshow(np.log10(deprojected_image), origin='lower', norm='asinh')
+            plt.title('Deprojected Image')
+            i_fig+=1
+
+
+        plt.subplot(1,nfigs,i_fig)
+        plt.imshow(np.log10(polar_image), origin='lower', norm='asinh', extent = [phi_vals[0], phi_vals[-1], r_vals[0], r_vals[-1]], aspect='auto')
+        plt.title('Polar Projection')
+        i_fig+=1
+
+
+        
+        plt.tight_layout()
+        plt.show()
+
+
+    return results
+
+
+
+
+def find_bar_in_fourier_decomposition(fourier_output, A2_normalized_threshold = 0.2, delta_phi_threshold = 15, sky_noise = None, plot = False):
+    """
+    Automates bar parameter extraction using raw I2 peak anchoring,
+    sky_noise noise truncation, and phase drift tracking.
+    
+    Parameters:
+    -----------
+
+    fourier_output: A fourier_output object, which is the output of fourier_decomposition(image)
+    sky_noise : float
+        The background noise standard deviation from the original image.
+    """
+
+    r_vals = fourier_output.r
+    
+    A0 = fourier_output.amp[0]
+    A2 = fourier_output.amp[2]
+    A2_normalized = A2/A0
+    phi2 = fourier_output.phi[2]
+
+    if sky_noise is None:
+       sky_noise = fourier_output.sky_noise
+
+    
+    # Double Safeguard: Truncate arrays where the galaxy signal hits the noise floor
+    # This prevents the outward phase loop from ever stepping into the chaotic sky background.
+    
+    idx_edge_galaxy = np.where(A0 < 5.0 * sky_noise)[0]
+    if len(idx_edge_galaxy) > 0:
+        idx_edge_galaxy = idx_edge_galaxy[0]
+    else:
+        idx_edge_galaxy = -1
+        
+    
+    # Fallback to prevent crashing if the thresholding is too aggressive on a faint object
+    if np.sum(idx_edge_galaxy) < 5:
+        idx_edge_galaxy = -1
+        
+    r_gal = r_vals[:idx_edge_galaxy]
+    A0_gal = A0[:idx_edge_galaxy]
+    A2_gal = A2[:idx_edge_galaxy]
+    A2_norm_gal = A2_normalized[:idx_edge_galaxy]
+    phi2_gal = phi2[:idx_edge_galaxy]
+
+    # Find where the raw I2 profile peaks inside the valid galaxy data
+    raw_peak_idx = np.argmax(A2_gal)
+    r_at_peak = r_gal[raw_peak_idx]
+    
+    # Bar Check: If normalized amplitude at this structural peak is <= 0.2, it's unbarred
+    if A2_norm_gal[raw_peak_idx] <= A2_normalized_threshold:
+        return np.nan, np.nan, np.nan
+        
+        # return {
+        #     'is_barred': False,
+        #     'bar_strength_Q2': 0.0,
+        #     'bar_length_pixels': 0.0,
+        #     'bar_pa_astro_deg': 0.0
+        # }
+    
+    # Establish the reference phase at this stable anchor point
+    ref_math_pa = phi2_gal[raw_peak_idx]
+    
+    # Move outwards from the raw peak radius to track phase drift
+    outward_indices = np.where(r_gal > r_at_peak)[0]
+    r_bar = r_gal[-1]  # Default fallback to the edge of the detectable galaxy
+
+    found_bar_end = False
+    for idx in outward_indices:
+        # Calculate angular distance accounting for the -90 to +90 wrapping
+        phase_drift = np.abs(phi2_gal[idx] - ref_math_pa)
+        phase_drift = np.minimum(phase_drift, 180.0 - phase_drift)
+        
+        # Stop the moment the phase profile twists by more than 15 degrees
+        if phase_drift > delta_phi_threshold:
+            r_bar = r_gal[idx]
+            found_bar_end = True
+            break
+
+    if found_bar_end == False:
+        return np.nan, np.nan, np.nan
+        
+            
+    # Isolate the region belonging strictly to the verified bar bounds
+    bar_mask = (r_gal <= r_bar)
+    
+    # Extract quantitative parameters within the clean bar region
+    Q2 = np.max(A2_norm_gal[bar_mask])
+    median_math_pa = np.median(phi2_gal[bar_mask])
+    
+    # Convert the final stable math phase back to Astronomical PA (North through East)
+    #astro_bar_pa = (90.0 - median_math_pa) % 180.0
+
+
+
+
+
+
+
+    if plot: 
+        plt.figure(figsize = (10,6))
+        plt.subplot(2,2,1)
+
+        plt.plot(fourier_output.r, fourier_output.amp[0])
+
+        plt.axvline(r_gal[-1], ls = '--', c = 'k', label = '5*sky_noise')
+        plt.axvline(r_bar, ls = '--', c = 'C1', label = 'Bar Radius')
+
+        
+        plt.xlabel('Radius')
+        plt.ylabel('A0')
+        plt.legend()
+
+        
+        plt.subplot(2,2,2)
+
+        plt.plot(fourier_output.r, fourier_output.amp[2]/fourier_output.amp[0])
+
+        
+        plt.axvline(r_gal[-1], ls = '--', c = 'k', label = '5*sky_noise')
+        plt.axvline(r_bar, ls = '--', c = 'C1', label = 'Bar Radius')
+
+        
+        plt.xlabel('Radius')
+        plt.ylabel('A2/A0')
+        plt.ylim(0,2)
+
+        
+        plt.subplot(2,2,3)
+
+        plt.plot(fourier_output.r, fourier_output.amp[2])
+
+        plt.axvline(r_gal[-1], ls = '--', c = 'k', label = '5*sky_noise')
+        plt.axvline(r_bar, ls = '--', c = 'C1', label = 'Bar Radius')
+        
+        plt.xlabel('Radius')
+        plt.ylabel('A2')
+
+
+
+        plt.subplot(2,2,4)
+
+        plt.plot(fourier_output.r, fourier_output.phi[2])
+
+        plt.axvline(r_gal[-1], ls = '--', c = 'k', label = '5*sky_noise')
+        plt.axvline(r_bar, ls = '--', c = 'C1', label = 'Bar Radius')
+
+        
+        plt.xlabel('Radius')
+        plt.ylabel('Phi2')
+
+
+
+
+        plt.tight_layout()
+        plt.show()
+
+
+    
+
+    return r_bar, Q2, median_math_pa
+    
+    # return {
+    #     'is_barred': True,
+    #     'bar_strength_Q2': Q2,
+    #     'bar_length_pixels': r_bar,
+    #     'bar_pa_astro_deg': astro_bar_pa
+    # }
+    
