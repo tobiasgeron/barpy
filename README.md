@@ -36,6 +36,6 @@ This code was last tested with python 3.14.
 
 
 # TODO
--Improve documentation
--Add unit tests
--Implement bar torque techniques. 
+- Improve documentation
+- Add unit tests
+- Implement bar torque techniques. 
